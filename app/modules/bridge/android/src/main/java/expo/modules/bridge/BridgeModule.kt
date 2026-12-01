@@ -67,7 +67,10 @@ class BridgeModule : Module() {
   @Volatile private var gateway: InetAddress? = null
   @Volatile private var stopReason: String? = null
   @Volatile private var conntestOk = false
-  @Volatile private var dnsUpstream: String? = null // "none", the nameserver dnsmasq reported, or null = unknown
+  @Volatile private var dnsUpstream: String? = null
+  @Volatile private var lastClientIp: String? = null // source of the Switch's proxy requests
+  @Volatile private var lastRequest: String? = null   // e.g. "CONNECT api.hac.lp1.ctest.srv.nintendo.net:443 → 404"
+  @Volatile private var lastRequestAt: Long = 0 // "none", the nameserver dnsmasq reported, or null = unknown
 
   // Last snapshot, so status polls can log what changed.
   private var lastAirplane: Boolean? = null
@@ -83,6 +86,7 @@ class BridgeModule : Module() {
     AsyncFunction("startAp") Coroutine { -> start() }
     AsyncFunction("stopAp") { stop(null) }
     AsyncFunction("getStatus") Coroutine { -> status() }
+    AsyncFunction("sendPayload") { uri: String, ip: String, port: Int -> sendPayload(uri, ip, port) }
     Function("getLogs") { synchronized(history) { history.toList() } }
 
     OnCreate { startDnsLog() }
@@ -110,6 +114,9 @@ class BridgeModule : Module() {
     stopReason = null
     conntestOk = false
     dnsUpstream = null
+    lastClientIp = null
+    lastRequest = null
+    lastRequestAt = 0
     val ctx = requireNotNull(appContext.reactContext)
     val cm = ctx.getSystemService(ConnectivityManager::class.java).also { this.cm = it }
     val p2p = ctx.getSystemService(WifiP2pManager::class.java)
@@ -271,6 +278,9 @@ class BridgeModule : Module() {
         "proxyListening" to (server?.isClosed == false),
         "clients" to clients,
         "conntestOk" to conntestOk,
+        "lastClientIp" to lastClientIp,
+        "lastRequest" to lastRequest,
+        "lastRequestAt" to lastRequestAt.toDouble(),
         "stopReason" to stopReason,
       ),
       "dns" to mapOf("logAccess" to hasReadLogs(ctx), "upstream" to dnsUpstream),
@@ -340,6 +350,18 @@ class BridgeModule : Module() {
     }
   }
 
+  // ── Payload relay (stub) ─────────────────────────────────────────────
+
+  private fun sendPayload(uri: String, ip: String, port: Int) {
+    Relay.validateTarget(ip, port)?.let { throw BridgeException(it) }
+    if (!running) throw BridgeException("Start the AP first")
+    val file = java.io.File(android.net.Uri.parse(uri).path ?: throw BridgeException("Bad payload path"))
+    if (!file.isFile || file.length() == 0L) throw BridgeException("Payload file is missing or empty")
+    log("relay", "would send ${file.name} (${file.length()} bytes) to $ip:$port")
+    // TODO(step 3): connect, write, shutdownOutput(), read the response until EOF.
+    throw BridgeException("Sending is not implemented yet")
+  }
+
   // ── Connectivity-check responder (replaces the Pico's DNS + port 80) ──
 
   private fun startResponder(addr: InetAddress) {
@@ -362,11 +384,14 @@ class BridgeModule : Module() {
             val reply = Conntest.reply(lines.first(), lines.drop(1))
             it.getOutputStream().apply { write(reply.raw.toByteArray(Charsets.ISO_8859_1)); flush() }
             if (reply.status == 200) conntestOk = true
+            lastClientIp = s.inetAddress.hostAddress
             val ms = (System.nanoTime() - t0) / 1_000_000
             val (method, target) = lines.first().split(' ').let { p -> p.getOrElse(0) { "?" } to p.getOrElse(1) { "" } }
             // Origin-form ("GET /") carries no host; prefix it so every line names one.
             val where = if (target.startsWith("/")) reply.host + target else target
             log("http", "${s.inetAddress.hostAddress} $method $where → ${reply.status} (${ms}ms)")
+            lastRequest = "$method $where → ${reply.status}"
+            lastRequestAt = System.currentTimeMillis()
             Log.d(TAG, "[http] $peer headers: ${lines.drop(1).joinToString(" | ")}")
           } catch (e: IOException) {
             log("http", "$peer connection error: ${e.message}")

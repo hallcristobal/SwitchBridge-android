@@ -1,6 +1,6 @@
 export type ApInfo = { ssid: string; passphrase: string; gateway: string };
 
-export type LogCat = 'app' | 'http' | 'dns';
+export type LogCat = 'app' | 'http' | 'dns' | 'relay';
 export type LogEntry = { cat: LogCat; msg: string; t: number };
 
 export type NetKind = 'ims' | 'vpn' | 'cellular' | 'wifi' | 'ethernet' | 'bluetooth' | 'other';
@@ -20,6 +20,11 @@ export type Status = {
     proxyListening: boolean;
     clients: string[];
     conntestOk: boolean;
+    /** Source IP of the latest proxy request: in practice the Switch. */
+    lastClientIp: string | null;
+    /** Latest proxy request ("METHOD target → status") and when (ms epoch, 0 = none). */
+    lastRequest: string | null;
+    lastRequestAt: number;
     stopReason: string | null;
   };
   /** upstream: "none", the nameserver dnsmasq reported, or null (unknown). */

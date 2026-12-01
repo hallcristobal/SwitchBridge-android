@@ -14,10 +14,16 @@ Never weaken these, never bind `0.0.0.0`, never add outbound connections, never 
 
 ## Layout
 
-- `App.tsx`: the single screen. Air-gap banner and status tiles (polled from `getStatus()` every 1 s), Start/Stop, AP details, and the log with app/http/dns filters. No router.
+- `App.tsx`: the shell. Polls `getStatus()` every 1 s, collects `onLog` events (seeded from native `getLogs()`), shows the air-gap banner on every tab, and draws a state-driven bottom tab bar (AP / Payloads / Logs). No router. All tabs stay mounted (`display: none`) so input survives switching.
+- `src/ApScreen.tsx`: status tiles, Start/Stop, AP details.
+- `src/PayloadsScreen.tsx`: target IP (defaults to the Switch IP seen by the proxy) and port, file picker, recent payloads, Send, and the `relay` log.
+- `src/LogsScreen.tsx`: the full log with app/http/dns/relay filters.
+- `src/payloads.ts`: picked files are **copied** into `Paths.document/payloads/` (picker URIs can lose permission after a restart), with recents in `recent-payloads.json` (max 10).
+- `src/ui.tsx`: shared colors, `Row`/`Button`/`Chip`, and log rendering. `errMsg()` strips Expo's "Call to function … rejected" wrapper.
 - `modules/bridge/`: a local Expo module; all the native code lives here.
   - `android/.../BridgeModule.kt`: Wi-Fi Direct group, air-gap check, watchdogs, status, port 8080 responder, dnsmasq log reader.
   - `android/.../Conntest.kt`: a pure function holding the Nintendo conntest host table (ported from `handleHttp()`). Unit-tested in `android/src/test/`.
+  - `android/.../Relay.kt`: payload relay. `validateTarget` only allows `192.168.49.2–254` (air gap) and is unit-tested. `sendPayload` in the module is currently a **stub**: it validates, logs `relay would send …`, then throws "not implemented".
   - `src/BridgeModule.types.ts`: the JS-facing types (`Status`, `LogEntry`).
 
 ## How it works (non-obvious facts, verified on a Pixel 9 Pro Fold, Android 16)
