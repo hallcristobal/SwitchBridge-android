@@ -1,15 +1,19 @@
 package expo.modules.bridge
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.wifi.WifiManager
 import android.net.wifi.p2p.WifiP2pConfig
+import android.net.wifi.p2p.WifiP2pGroup
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Looper
@@ -33,9 +37,24 @@ private const val SSID = "DIRECT-SB-SwitchBridge" // Wi-Fi Direct requires the D
 private const val PROXY_PORT = 8080
 private const val TAG = "SwitchBridge" // adb logcat -s SwitchBridge
 
+/** Network kinds the air gap watches, as reported to JS, with their human labels. */
+private val LABEL = mapOf(
+  "ims" to "Wi-Fi Calling",
+  "vpn" to "VPN",
+  "cellular" to "mobile data",
+  "wifi" to "Wi-Fi connection",
+  "ethernet" to "Ethernet",
+  "bluetooth" to "Bluetooth tethering",
+  "other" to "a network",
+)
+
 class BridgeException(message: String) : CodedException(message)
 
 class BridgeModule : Module() {
+  private data class Net(val id: String, val kind: String, val suspended: Boolean, val iface: String?) {
+    val label get() = LABEL.getValue(kind) + (if (suspended) " (suspended)" else "") + (iface?.let { " on $it" } ?: "")
+  }
+
   private var p2p: WifiP2pManager? = null
   private var channel: WifiP2pManager.Channel? = null
   private var cm: ConnectivityManager? = null
@@ -43,23 +62,54 @@ class BridgeModule : Module() {
   private var networkWatch: ConnectivityManager.NetworkCallback? = null
   private var airplaneWatch: BroadcastReceiver? = null
   private var server: ServerSocket? = null
+  private var dnsReader: Process? = null
   @Volatile private var running = false
+  @Volatile private var gateway: InetAddress? = null
+  @Volatile private var stopReason: String? = null
+  @Volatile private var conntestOk = false
+  @Volatile private var dnsUpstream: String? = null // "none", the nameserver dnsmasq reported, or null = unknown
+
+  // Last snapshot, so status polls can log what changed.
+  private var lastAirplane: Boolean? = null
+  private var lastNets: Map<String, String>? = null
+  private var lastClients: List<String>? = null
+  // Recent log lines, so the UI can show what was logged before it subscribed.
+  private val history = ArrayDeque<Map<String, Any>>()
 
   override fun definition() = ModuleDefinition {
     Name("BridgeModule")
-    Events("onRequest", "onStopped")
+    Events("onLog")
 
     AsyncFunction("startAp") Coroutine { -> start() }
     AsyncFunction("stopAp") { stop(null) }
+    AsyncFunction("getStatus") Coroutine { -> status() }
+    Function("getLogs") { synchronized(history) { history.toList() } }
 
+    OnCreate { startDnsLog() }
     // The AP lives exactly as long as the app.
     OnActivityDestroys { stop(null) }
-    OnDestroy { stop(null); channel?.close() }
+    OnDestroy { stop(null); channel?.close(); dnsReader?.destroy() }
   }
+
+  private fun log(cat: String, msg: String) {
+    Log.i(TAG, "[$cat] $msg")
+    val e = mapOf("cat" to cat, "msg" to msg, "t" to System.currentTimeMillis().toDouble())
+    synchronized(history) {
+      history.addLast(e)
+      if (history.size > 500) history.removeFirst()
+    }
+    runCatching { sendEvent("onLog", e) }
+  }
+
+  // ── Start / stop ─────────────────────────────────────────────────────
 
   @SuppressLint("MissingPermission") // requested from JS before startAp()
   private suspend fun start(): Map<String, String> {
+    log("app", "start requested")
     stop(null)
+    stopReason = null
+    conntestOk = false
+    dnsUpstream = null
     val ctx = requireNotNull(appContext.reactContext)
     val cm = ctx.getSystemService(ConnectivityManager::class.java).also { this.cm = it }
     val p2p = ctx.getSystemService(WifiP2pManager::class.java)
@@ -75,17 +125,22 @@ class BridgeModule : Module() {
       .build()
     running = true
     try {
-      p2pCall { p2p.removeGroup(ch, it) } // clears a stale group; failure just means there was none
+      // Clears a stale group; failure just means there was none.
+      log("app", "removing any previous group: ${p2pCall { p2p.removeGroup(ch, it) }?.let { reasonName(it) } ?: "removed"}")
       p2pCall { p2p.createGroup(ch, config, it) }?.let {
         throw BridgeException("Could not create the Wi-Fi group (${reasonName(it)}). Is Wi-Fi turned on?")
       }
-      val gateway = awaitGateway(p2p, ch) ?: throw BridgeException("The Wi-Fi group did not come up")
-      startResponder(gateway)
+      log("app", "createGroup accepted, waiting for the group address")
+      val gw = awaitGateway(p2p, ch) ?: throw BridgeException("The Wi-Fi group did not come up")
+      gateway = gw
+      startResponder(gw)
       // Registered last: it fires immediately for any network already present,
       // so a network that raced requireAirGap() above still tears everything down.
       startWatchdogs(ctx, cm)
-      return mapOf("ssid" to SSID, "passphrase" to passphrase(ctx), "gateway" to gateway.hostAddress!!)
+      log("app", "AP up: $SSID at ${gw.hostAddress}, watchdogs armed")
+      return mapOf("ssid" to SSID, "passphrase" to passphrase(ctx), "gateway" to gw.hostAddress!!)
     } catch (e: Exception) {
+      log("app", "start failed: ${e.message}")
       Log.w(TAG, "start failed", e)
       stop(null)
       // stop() fires removeGroup without waiting; a group still forming can ignore
@@ -99,43 +154,63 @@ class BridgeModule : Module() {
   private fun stop(reason: String?) {
     val wasRunning = running
     running = false
-    if (wasRunning) Log.i(TAG, "stop: ${reason ?: "requested"}")
+    if (wasRunning) {
+      log("app", "AP stopped: ${reason ?: "requested"}")
+      if (reason != null) stopReason = reason
+    }
     networkWatch?.let { runCatching { cm?.unregisterNetworkCallback(it) } }
     networkWatch = null
     airplaneWatch?.let { runCatching { receiverCtx?.unregisterReceiver(it) } }
     airplaneWatch = null
     runCatching { server?.close() }
     server = null
+    gateway = null
     channel?.let { runCatching { p2p?.removeGroup(it, null) } }
-    if (wasRunning && reason != null) runCatching { sendEvent("onStopped", mapOf("reason" to reason)) }
   }
 
   // ── Air gap ──────────────────────────────────────────────────────────
   // Without root we can't control routing/NAT, and some OEMs NAT Wi-Fi Direct
   // clients to the phone's upstream. So the guarantee is: no upstream exists.
-  // Airplane mode kills every cellular network (including restricted DUN/IMS
+  // Airplane mode kills every cellular radio network (including restricted DUN
   // ones apps can't see); every remaining network must be absent too.
 
   private fun requireAirGap(ctx: Context, cm: ConnectivityManager) {
-    if (!airplaneOn(ctx)) throw BridgeException("Turn on airplane mode first (then turn Wi-Fi back on)")
-    @Suppress("DEPRECATION")
-    val networks = cm.allNetworks.filterNot { isLocalP2p(cm, it) }
-    Log.i(TAG, "air-gap check: ${networks.map { "$it ${cm.getNetworkCapabilities(it)}" }}")
-    // After airplane mode goes on, Android keeps mobile data around as SUSPENDED
-    // (no traffic) for ~2 min before removing it. Still refused: it exists.
-    if (networks.isNotEmpty() && networks.all { cm.getNetworkCapabilities(it)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED) == false }) {
-      val what = networks.map { describe(cm, it) }.distinct().joinToString()
+    val airplane = airplaneOn(ctx)
+    val nets = networks(cm)
+    log("app", "air-gap check: airplane ${if (airplane) "on" else "OFF"}, networks: ${nets.joinToString { "${it.id} ${it.label}" }.ifEmpty { "none" }}")
+    if (!airplane) throw BridgeException("Turn on airplane mode first (then turn Wi-Fi back on)")
+    // A network that just lost its link (Wi-Fi Calling after leaving Wi-Fi,
+    // mobile data after airplane mode) lingers SUSPENDED (no traffic) for
+    // ~1.5–2.5 min before Android removes it. Still refused: it exists.
+    if (nets.isNotEmpty() && nets.all { it.suspended }) {
+      val what = nets.map { LABEL.getValue(it.kind) }.distinct().joinToString()
       throw BridgeException("$what is still shutting down (Android takes ~1.5–2.5 minutes). Try again shortly.")
     }
-    val present = networks.map { describe(cm, it) }.distinct()
-    if (present.isNotEmpty()) throw BridgeException("Turn off: ${present.joinToString()}")
+    if (nets.isNotEmpty()) throw BridgeException("Turn off: ${nets.map { LABEL.getValue(it.kind) }.distinct().joinToString()}")
   }
 
-  /** A Wi-Fi Direct group (ours, or one still being torn down): local-only, no internet. */
-  private fun isLocalP2p(cm: ConnectivityManager, n: Network): Boolean {
-    val iface = cm.getLinkProperties(n)?.interfaceName ?: return false
-    val caps = cm.getNetworkCapabilities(n) ?: return false
-    return iface.startsWith("p2p-") && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+  /** Every network except Wi-Fi Direct groups (ours, or one being torn down: local-only). */
+  @Suppress("DEPRECATION")
+  private fun networks(cm: ConnectivityManager): List<Net> = cm.allNetworks.mapNotNull { n ->
+    val caps = cm.getNetworkCapabilities(n)
+    val iface = cm.getLinkProperties(n)?.interfaceName
+    val internet = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+    if (iface?.startsWith("p2p-") == true && !internet) return@mapNotNull null
+    val suspended = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED) == false
+    Net(n.toString(), kind(caps), suspended, iface)
+  }
+
+  private fun kind(caps: NetworkCapabilities?): String {
+    caps ?: return "other"
+    // Voice-only IMS network; in airplane mode it can only be running over Wi-Fi.
+    if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_IMS)) return "ims"
+    return listOf(
+      NetworkCapabilities.TRANSPORT_VPN to "vpn",
+      NetworkCapabilities.TRANSPORT_CELLULAR to "cellular",
+      NetworkCapabilities.TRANSPORT_WIFI to "wifi",
+      NetworkCapabilities.TRANSPORT_ETHERNET to "ethernet",
+      NetworkCapabilities.TRANSPORT_BLUETOOTH to "bluetooth",
+    ).firstOrNull { caps.hasTransport(it.first) }?.second ?: "other"
   }
 
   private fun startWatchdogs(ctx: Context, cm: ConnectivityManager) {
@@ -145,14 +220,21 @@ class BridgeModule : Module() {
       .removeCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)
       .build()
     val cb = object : ConnectivityManager.NetworkCallback() {
-      override fun onAvailable(network: Network) = stop("${describe(cm, network)} came up")
+      override fun onAvailable(network: Network) {
+        val what = LABEL.getValue(kind(cm.getNetworkCapabilities(network)))
+        log("app", "watchdog: network $network ($what) appeared")
+        stop("$what came up")
+      }
     }
     cm.registerNetworkCallback(request, cb)
     networkWatch = cb
 
     val r = object : BroadcastReceiver() {
       override fun onReceive(c: Context, i: Intent) {
-        if (!airplaneOn(c)) stop("Airplane mode was turned off")
+        if (!airplaneOn(c)) {
+          log("app", "watchdog: airplane mode turned off")
+          stop("Airplane mode was turned off")
+        }
       }
     }
     ContextCompat.registerReceiver(
@@ -165,17 +247,97 @@ class BridgeModule : Module() {
   private fun airplaneOn(ctx: Context) =
     Settings.Global.getInt(ctx.contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0) == 1
 
-  private fun describe(cm: ConnectivityManager, n: Network): String {
-    val caps = cm.getNetworkCapabilities(n) ?: return "a network"
-    // Voice-only IMS network; in airplane mode it can only be running over Wi-Fi.
-    if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_IMS)) return "Wi-Fi Calling"
-    return listOf(
-      NetworkCapabilities.TRANSPORT_VPN to "VPN",
-      NetworkCapabilities.TRANSPORT_CELLULAR to "mobile data",
-      NetworkCapabilities.TRANSPORT_WIFI to "Wi-Fi connection",
-      NetworkCapabilities.TRANSPORT_ETHERNET to "Ethernet",
-      NetworkCapabilities.TRANSPORT_BLUETOOTH to "Bluetooth tethering",
-    ).firstOrNull { caps.hasTransport(it.first) }?.second ?: "a network"
+  // ── Status (polled by the UI; same sources the air-gap check uses) ────
+
+  @SuppressLint("MissingPermission")
+  private suspend fun status(): Map<String, Any?> {
+    val ctx = appContext.reactContext ?: return emptyMap()
+    val cm = ctx.getSystemService(ConnectivityManager::class.java)
+    val airplane = airplaneOn(ctx)
+    val nets = networks(cm)
+    val clients = if (running) groupClients() else emptyList()
+    logChanges(airplane, nets, clients)
+    return mapOf(
+      "airplane" to airplane,
+      "wifiRadio" to ctx.getSystemService(WifiManager::class.java).isWifiEnabled,
+      "networks" to nets.map { mapOf("id" to it.id, "kind" to it.kind, "suspended" to it.suspended, "iface" to it.iface) },
+      "gapped" to (airplane && nets.isEmpty()),
+      "ap" to mapOf(
+        "running" to running,
+        "ssid" to SSID,
+        "passphrase" to passphrase(ctx),
+        "gateway" to gateway?.hostAddress,
+        "proxyPort" to PROXY_PORT,
+        "proxyListening" to (server?.isClosed == false),
+        "clients" to clients,
+        "conntestOk" to conntestOk,
+        "stopReason" to stopReason,
+      ),
+      "dns" to mapOf("logAccess" to hasReadLogs(ctx), "upstream" to dnsUpstream),
+    )
+  }
+
+  private fun logChanges(airplane: Boolean, nets: List<Net>, clients: List<String>) {
+    if (lastAirplane != null && airplane != lastAirplane) log("app", "airplane mode ${if (airplane) "on" else "off"}")
+    lastAirplane = airplane
+    val now = nets.associate { it.id to it.label }
+    val prev = lastNets
+    if (prev == null) {
+      log("app", "networks: ${now.entries.joinToString { "${it.key} ${it.value}" }.ifEmpty { "none" }}")
+    } else {
+      now.forEach { (id, d) -> if (prev[id] != d) log("app", "network $id: ${prev[id]?.let { "$it → " } ?: "appeared: "}$d") }
+      (prev.keys - now.keys).forEach { log("app", "network $it gone (was ${prev[it]})") }
+    }
+    lastNets = now
+    if (clients != lastClients && (running || lastClients?.isNotEmpty() == true)) {
+      log("app", "AP clients (${clients.size}): ${clients.joinToString().ifEmpty { "none" }}")
+    }
+    lastClients = clients
+  }
+
+  @SuppressLint("MissingPermission")
+  private suspend fun groupClients(): List<String> {
+    val p2p = p2p ?: return emptyList()
+    val ch = channel ?: return emptyList()
+    val group = suspendCancellableCoroutine<WifiP2pGroup?> { c -> p2p.requestGroupInfo(ch) { c.resume(it) } }
+    return group?.clientList?.map { it.deviceAddress } ?: emptyList()
+  }
+
+  // ── DNS log: Android's own DNS/DHCP server for the AP (dnsmasq) ───────
+  // We can't bind port 53, so Android serves DNS to the Switch. Its log says
+  // whether it has an upstream nameserver: the direct air-gap signal for DNS.
+  // Reading another process's log needs READ_LOGS (developer permission,
+  // granted once over adb). dnsmasq does not log individual queries.
+
+  private fun hasReadLogs(ctx: Context) =
+    ctx.checkSelfPermission(Manifest.permission.READ_LOGS) == PackageManager.PERMISSION_GRANTED
+
+  private fun startDnsLog() {
+    val ctx = appContext.reactContext ?: return
+    if (!hasReadLogs(ctx)) {
+      log("dns", "No access to system logs. Grant once: adb shell pm grant ${ctx.packageName} android.permission.READ_LOGS, then restart the app.")
+      return
+    }
+    thread(name = "dnslog", isDaemon = true) {
+      try {
+        val p = ProcessBuilder("logcat", "-v", "time", "-T", "2000", "dnsmasq:V", "NetworkStackService:V", "*:S")
+          .redirectErrorStream(true).start()
+        dnsReader = p
+        p.inputStream.bufferedReader().forEachLine { line ->
+          if ("NetworkStackService" in line && ".DHCP]" !in line) return@forEachLine
+          when {
+            "no upstream servers configured" in line -> dnsUpstream = "none"
+            "using nameserver" in line -> {
+              dnsUpstream = line.substringAfter("using nameserver").trim()
+              if (running) stop("AP DNS got an upstream server: $dnsUpstream")
+            }
+          }
+          log("dns", line)
+        }
+      } catch (e: IOException) {
+        log("dns", "log reader stopped: ${e.message}")
+      }
+    }
   }
 
   // ── Connectivity-check responder (replaces the Pico's DNS + port 80) ──
@@ -187,18 +349,27 @@ class BridgeModule : Module() {
       throw BridgeException("Port $PROXY_PORT is busy: ${e.message}")
     }
     server = ss
+    log("app", "proxy responder listening on ${addr.hostAddress}:$PROXY_PORT")
     thread(name = "conntest", isDaemon = true) {
       while (!ss.isClosed) {
         val s = try { ss.accept() } catch (e: IOException) { break }
+        val peer = "${s.inetAddress.hostAddress}:${s.port}"
+        val t0 = System.nanoTime()
         s.use {
           try {
             it.soTimeout = 5000
-            val head = readHead(it.getInputStream())
-            val lines = head.lines()
+            val lines = readHead(it.getInputStream()).lines()
             val reply = Conntest.reply(lines.first(), lines.drop(1))
             it.getOutputStream().apply { write(reply.raw.toByteArray(Charsets.ISO_8859_1)); flush() }
-            sendEvent("onRequest", mapOf("host" to reply.host, "status" to reply.status, "line" to lines.first().take(200)))
-          } catch (e: IOException) { // client went away; nothing to do
+            if (reply.status == 200) conntestOk = true
+            val ms = (System.nanoTime() - t0) / 1_000_000
+            val (method, target) = lines.first().split(' ').let { p -> p.getOrElse(0) { "?" } to p.getOrElse(1) { "" } }
+            // Origin-form ("GET /") carries no host; prefix it so every line names one.
+            val where = if (target.startsWith("/")) reply.host + target else target
+            log("http", "${s.inetAddress.hostAddress} $method $where → ${reply.status} (${ms}ms)")
+            Log.d(TAG, "[http] $peer headers: ${lines.drop(1).joinToString(" | ")}")
+          } catch (e: IOException) {
+            log("http", "$peer connection error: ${e.message}")
           }
         }
       }
@@ -233,7 +404,8 @@ class BridgeModule : Module() {
   private suspend fun awaitGateway(p2p: WifiP2pManager, ch: WifiP2pManager.Channel): InetAddress? {
     repeat(40) { i ->
       val info = suspendCancellableCoroutine<WifiP2pInfo?> { c -> p2p.requestConnectionInfo(ch) { c.resume(it) } }
-      Log.i(TAG, "awaitGateway #$i: $info")
+      log("app", "group poll #$i: formed=${info?.groupFormed} owner=${info?.isGroupOwner} address=${info?.groupOwnerAddress?.hostAddress}")
+      // Android briefly reports formed+owner with no address yet; keep waiting for it.
       if (info?.groupFormed == true && info.isGroupOwner && info.groupOwnerAddress != null) return info.groupOwnerAddress
       delay(250)
     }
@@ -243,6 +415,7 @@ class BridgeModule : Module() {
   private fun reasonName(r: Int) = when (r) {
     WifiP2pManager.P2P_UNSUPPORTED -> "Wi-Fi Direct unsupported"
     WifiP2pManager.BUSY -> "busy"
+    WifiP2pManager.ERROR -> "error (usually: no group to remove)"
     else -> "error $r"
   }
 
