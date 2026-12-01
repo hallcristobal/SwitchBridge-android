@@ -15,14 +15,20 @@ Never weaken these, never bind `0.0.0.0`, never add outbound connections, never 
 ## Layout
 
 - `App.tsx`: the shell. Polls `getStatus()` every 1 s, collects `onLog` events (seeded from native `getLogs()`), shows the air-gap banner on every tab, and draws a state-driven bottom tab bar (AP / Payloads / Logs). No router. All tabs stay mounted (`display: none`) so input survives switching.
-- `src/ApScreen.tsx`: status tiles, Start/Stop, AP details.
+- `src/ApScreen.tsx`: status tiles, Start/Stop, AP details. Columns come from `useWindowDimensions().width >= 600` (2 unfolded, 1 folded), and tile widths are computed from the grid's measured `onLayout` width. **Don't use percentage `flexBasis` for the grid:** it was resolved once and went stale across fold/unfold (4 columns, or 1).
+- `src/ClientsModal.tsx`: tap "Bridge AP" or "Clients" to open it. Lists each client's MAC, IP and hostname, refreshed every 2 s.
 - `src/PayloadsScreen.tsx`: target IP (defaults to the Switch IP seen by the proxy) and port, file picker, recent payloads, Send, and the `relay` log.
 - `src/LogsScreen.tsx`: the full log with app/http/dns/relay filters.
 - `src/payloads.ts`: picked files are **copied** into `Paths.document/payloads/` (picker URIs can lose permission after a restart), with recents in `recent-payloads.json` (max 10).
-- `src/ui.tsx`: shared colors, `Row`/`Button`/`Chip`, and log rendering. `errMsg()` strips Expo's "Call to function … rejected" wrapper.
+- `src/ui.tsx`: the **hekate (Nyx) theme** and shared components (`Button`, `Chip`, `Input`, `Row`, `Section`, `Icon`, log rendering). `errMsg()` strips Expo's "Call to function … rejected" wrapper.
+  - The colors are copied from hekate's `lv_theme_hekate.{c,h}` and `gui.c`, with each source cited in the comments. Use `color.*` and `font.*` only; never write a hex value or font family directly in a screen.
+  - Fonts: Inter (hekate's Inter UI) for the interface and Ubuntu Mono for data and logs, both loaded with `useFonts` in `App.tsx`. Icons are FontAwesome 4 (`@expo/vector-icons`), which matches hekate's symbol font.
+  - Look: background `#2D2D2D`; light-grey rules under the header and above the tabs; values in turquoise/yellow/red by state; cyan `Section:` headers; buttons are `#3D3D3D` slabs that get a teal border and turquoise text when pressed.
 - `modules/bridge/`: a local Expo module; all the native code lives here.
   - `android/.../BridgeModule.kt`: Wi-Fi Direct group, air-gap check, watchdogs, status, port 8080 responder, dnsmasq log reader.
   - `android/.../Conntest.kt`: a pure function holding the Nintendo conntest host table (ported from `handleHttp()`). Unit-tested in `android/src/test/`.
+  - `android/.../Clients.kt`: parses `dumpsys tethering` (current IP↔MAC) and `dumpsys network_stack` (DHCP leases → hostname). Unit-tested on real lines. Needs the adb-granted **`DUMP`** permission; without it, only MACs (from `WifiP2pGroup`) and the Switch's proxy IP are shown. The Switch sends no DHCP hostname.
+  - `saveLog` writes to `Download/SwitchBridge/` through MediaStore (no permission needed).
   - `android/.../Relay.kt`: payload relay. `validateTarget` only allows `192.168.49.2–254` (air gap) and is unit-tested. `sendPayload` in the module is currently a **stub**: it validates, logs `relay would send …`, then throws "not implemented".
   - `src/BridgeModule.types.ts`: the JS-facing types (`Status`, `LogEntry`).
 
@@ -49,6 +55,8 @@ cd android && ./gradlew app:assembleDebug -x lint -x test -PreactNativeArchitect
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 adb logcat -s SwitchBridge               # app log (same lines as the in-app log)
 adb shell pm grant dev.switchbridge.app android.permission.READ_LOGS   # enables the DNS log; survives reinstalls
+adb shell pm grant dev.switchbridge.app android.permission.DUMP        # enables client IPs/hostnames
+adb shell cmd device_state state 2|0|reset   # simulate unfold/fold on the Fold for layout testing
 ```
 
 - `npx expo prebuild` regenerates `android/`. Never edit `android/` by hand.

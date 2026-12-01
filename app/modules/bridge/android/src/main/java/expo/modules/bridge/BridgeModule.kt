@@ -48,7 +48,11 @@ private val LABEL = mapOf(
   "other" to "a network",
 )
 
-class BridgeException(message: String) : CodedException(message)
+/**
+ * User-facing failure. `code` is what the app translates (see src/i18n.ts → errors);
+ * `message` is the English fallback and what the log shows.
+ */
+class BridgeException(code: String, message: String) : CodedException(code, message, null)
 
 class BridgeModule : Module() {
   private data class Net(val id: String, val kind: String, val suspended: Boolean, val iface: String?) {
@@ -87,6 +91,8 @@ class BridgeModule : Module() {
     AsyncFunction("stopAp") { stop(null) }
     AsyncFunction("getStatus") Coroutine { -> status() }
     AsyncFunction("sendPayload") { uri: String, ip: String, port: Int -> sendPayload(uri, ip, port) }
+    AsyncFunction("getClients") Coroutine { -> clients() }
+    AsyncFunction("saveLog") { text: String, lines: Int -> saveLog(text, lines) }
     Function("getLogs") { synchronized(history) { history.toList() } }
 
     OnCreate { startDnsLog() }
@@ -120,7 +126,7 @@ class BridgeModule : Module() {
     val ctx = requireNotNull(appContext.reactContext)
     val cm = ctx.getSystemService(ConnectivityManager::class.java).also { this.cm = it }
     val p2p = ctx.getSystemService(WifiP2pManager::class.java)
-      ?: throw BridgeException("This phone does not support Wi-Fi Direct")
+      ?: throw BridgeException("NO_WIFI_DIRECT", "This phone does not support Wi-Fi Direct")
     this.p2p = p2p
     requireAirGap(ctx, cm)
 
@@ -135,10 +141,10 @@ class BridgeModule : Module() {
       // Clears a stale group; failure just means there was none.
       log("app", "removing any previous group: ${p2pCall { p2p.removeGroup(ch, it) }?.let { reasonName(it) } ?: "removed"}")
       p2pCall { p2p.createGroup(ch, config, it) }?.let {
-        throw BridgeException("Could not create the Wi-Fi group (${reasonName(it)}). Is Wi-Fi turned on?")
+        throw BridgeException("GROUP_CREATE_FAILED", "Could not create the Wi-Fi group (${reasonName(it)}). Is Wi-Fi turned on?")
       }
       log("app", "createGroup accepted, waiting for the group address")
-      val gw = awaitGateway(p2p, ch) ?: throw BridgeException("The Wi-Fi group did not come up")
+      val gw = awaitGateway(p2p, ch) ?: throw BridgeException("GROUP_TIMEOUT", "The Wi-Fi group did not come up")
       gateway = gw
       startResponder(gw)
       // Registered last: it fires immediately for any network already present,
@@ -153,16 +159,17 @@ class BridgeModule : Module() {
       // stop() fires removeGroup without waiting; a group still forming can ignore
       // that and outlive the failure. Wait for the removal to actually land.
       runCatching { p2pCall { p2p.removeGroup(ch, it) } }
-      throw if (e is SecurityException) BridgeException("Nearby Wi-Fi devices / location permission is missing") else e
+      throw if (e is SecurityException) BridgeException("PERMISSION_MISSING", "Nearby Wi-Fi devices / location permission is missing") else e
     }
   }
 
   @Synchronized
-  private fun stop(reason: String?) {
+  /** reason: code shown (translated) in the UI, e.g. "network:vpn"; detail: English for the log. */
+  private fun stop(reason: String?, detail: String? = null) {
     val wasRunning = running
     running = false
     if (wasRunning) {
-      log("app", "AP stopped: ${reason ?: "requested"}")
+      log("app", "AP stopped: ${detail ?: reason ?: "requested"}")
       if (reason != null) stopReason = reason
     }
     networkWatch?.let { runCatching { cm?.unregisterNetworkCallback(it) } }
@@ -185,15 +192,15 @@ class BridgeModule : Module() {
     val airplane = airplaneOn(ctx)
     val nets = networks(cm)
     log("app", "air-gap check: airplane ${if (airplane) "on" else "OFF"}, networks: ${nets.joinToString { "${it.id} ${it.label}" }.ifEmpty { "none" }}")
-    if (!airplane) throw BridgeException("Turn on airplane mode first (then turn Wi-Fi back on)")
+    if (!airplane) throw BridgeException("AIRPLANE_OFF", "Turn on Airplane Mode first (then turn Wi-Fi back on)")
     // A network that just lost its link (Wi-Fi Calling after leaving Wi-Fi,
     // mobile data after airplane mode) lingers SUSPENDED (no traffic) for
     // ~1.5–2.5 min before Android removes it. Still refused: it exists.
     if (nets.isNotEmpty() && nets.all { it.suspended }) {
       val what = nets.map { LABEL.getValue(it.kind) }.distinct().joinToString()
-      throw BridgeException("$what is still shutting down (Android takes ~1.5–2.5 minutes). Try again shortly.")
+      throw BridgeException("NETWORK_SHUTTING_DOWN", "$what is still shutting down (Android takes ~1.5–2.5 minutes). Try again shortly.")
     }
-    if (nets.isNotEmpty()) throw BridgeException("Turn off: ${nets.map { LABEL.getValue(it.kind) }.distinct().joinToString()}")
+    if (nets.isNotEmpty()) throw BridgeException("NETWORK_PRESENT", "Turn off: ${nets.map { LABEL.getValue(it.kind) }.distinct().joinToString()}")
   }
 
   /** Every network except Wi-Fi Direct groups (ours, or one being torn down: local-only). */
@@ -230,7 +237,7 @@ class BridgeModule : Module() {
       override fun onAvailable(network: Network) {
         val what = LABEL.getValue(kind(cm.getNetworkCapabilities(network)))
         log("app", "watchdog: network $network ($what) appeared")
-        stop("$what came up")
+        stop("network:${kind(cm.getNetworkCapabilities(network))}", "$what came up")
       }
     }
     cm.registerNetworkCallback(request, cb)
@@ -240,7 +247,7 @@ class BridgeModule : Module() {
       override fun onReceive(c: Context, i: Intent) {
         if (!airplaneOn(c)) {
           log("app", "watchdog: airplane mode turned off")
-          stop("Airplane mode was turned off")
+          stop("airplane_off", "Airplane Mode was turned off")
         }
       }
     }
@@ -339,7 +346,7 @@ class BridgeModule : Module() {
             "no upstream servers configured" in line -> dnsUpstream = "none"
             "using nameserver" in line -> {
               dnsUpstream = line.substringAfter("using nameserver").trim()
-              if (running) stop("AP DNS got an upstream server: $dnsUpstream")
+              if (running) stop("dns_upstream", "AP DNS got an upstream server: $dnsUpstream")
             }
           }
           log("dns", line)
@@ -350,16 +357,61 @@ class BridgeModule : Module() {
     }
   }
 
+  // ── Clients (MAC from the group; IP + hostname need DUMP, adb-granted) ─
+
+  @SuppressLint("MissingPermission")
+  private suspend fun clients(): Map<String, Any?> {
+    val ctx = requireNotNull(appContext.reactContext)
+    val macs = if (running) groupClients() else emptyList()
+    val dump = ctx.checkSelfPermission(Manifest.permission.DUMP) == PackageManager.PERMISSION_GRANTED
+    val ipByMac = if (dump) Clients.ipsFromTethering(dumpsys("tethering")) else emptyMap()
+    val nameByMac = if (dump) Clients.hostnamesFromLeases(dumpsys("network_stack")) else emptyMap()
+    return mapOf(
+      "dumpAccess" to dump,
+      "clients" to macs.map { mac ->
+        val ip = ipByMac[mac]
+        mapOf("mac" to mac, "ip" to ip, "hostname" to nameByMac[mac], "isSwitch" to (ip != null && ip == lastClientIp))
+      },
+    )
+  }
+
+  private fun dumpsys(service: String): String = try {
+    val p = ProcessBuilder("dumpsys", service).redirectErrorStream(true).start()
+    p.inputStream.bufferedReader().use { it.readText() }.also { p.waitFor() }
+  } catch (e: IOException) {
+    log("app", "dumpsys $service failed: ${e.message}")
+    ""
+  }
+
+  // ── Save log to Download/SwitchBridge (MediaStore: no permission needed) ─
+
+  private fun saveLog(text: String, lines: Int): String {
+    val ctx = requireNotNull(appContext.reactContext)
+    val name = "SwitchBridge-log-" + java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(java.util.Date()) + ".txt"
+    val values = android.content.ContentValues().apply {
+      put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name)
+      put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+      put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Download/SwitchBridge")
+    }
+    val uri = ctx.contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+      ?: throw BridgeException("LOG_SAVE_FAILED", "Could not create the log file")
+    ctx.contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray()) }
+      ?: throw BridgeException("LOG_SAVE_FAILED", "Could not write the log file")
+    val where = "Download/SwitchBridge/$name"
+    log("app", "saved $lines log lines to $where")
+    return where
+  }
+
   // ── Payload relay (stub) ─────────────────────────────────────────────
 
   private fun sendPayload(uri: String, ip: String, port: Int) {
-    Relay.validateTarget(ip, port)?.let { throw BridgeException(it) }
-    if (!running) throw BridgeException("Start the AP first")
-    val file = java.io.File(android.net.Uri.parse(uri).path ?: throw BridgeException("Bad payload path"))
-    if (!file.isFile || file.length() == 0L) throw BridgeException("Payload file is missing or empty")
+    Relay.validateTarget(ip, port)?.let { throw BridgeException(it.first, it.second) }
+    if (!running) throw BridgeException("AP_NOT_RUNNING", "Start the AP first")
+    val file = java.io.File(android.net.Uri.parse(uri).path ?: throw BridgeException("PAYLOAD_MISSING", "Bad payload path"))
+    if (!file.isFile || file.length() == 0L) throw BridgeException("PAYLOAD_MISSING", "Payload file is missing or empty")
     log("relay", "would send ${file.name} (${file.length()} bytes) to $ip:$port")
     // TODO(step 3): connect, write, shutdownOutput(), read the response until EOF.
-    throw BridgeException("Sending is not implemented yet")
+    throw BridgeException("NOT_IMPLEMENTED", "Sending is not implemented yet")
   }
 
   // ── Connectivity-check responder (replaces the Pico's DNS + port 80) ──
@@ -368,7 +420,7 @@ class BridgeModule : Module() {
     val ss = try {
       ServerSocket(PROXY_PORT, 8, addr) // gateway only, never 0.0.0.0
     } catch (e: IOException) {
-      throw BridgeException("Port $PROXY_PORT is busy: ${e.message}")
+      throw BridgeException("PROXY_PORT_BUSY", "Port $PROXY_PORT is busy: ${e.message}")
     }
     server = ss
     log("app", "proxy responder listening on ${addr.hostAddress}:$PROXY_PORT")

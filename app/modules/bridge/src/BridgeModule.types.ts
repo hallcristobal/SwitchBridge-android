@@ -31,6 +31,10 @@ export type Status = {
   dns: { logAccess: boolean; upstream: string | null };
 };
 
+export type Client = { mac: string; ip: string | null; hostname: string | null; isSwitch: boolean };
+/** dumpAccess: DUMP granted (needed for IPs/hostnames). */
+export type ClientList = { dumpAccess: boolean; clients: Client[] };
+
 export type BridgeModuleEvents = {
   onLog: (e: LogEntry) => void;
 };

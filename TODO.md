@@ -14,6 +14,10 @@
 - [ ] Optional foreground service if sends need to survive screen-off (the AP is meant to die with the app).
 
 ## Done
+- [x] Fold layout: 2 columns unfolded and 1 folded, stable across fold/unfold (checked with simulated device states).
+- [x] Logs tab: SAVE writes the visible log to `Download/SwitchBridge/`.
+- [x] Client list popup (MAC/IP/hostname via the DUMP grant), with the Switch identified.
+- [x] hekate (Nyx) theme: exact colors from hekate's source, Inter and Ubuntu Mono fonts, FontAwesome icons.
 - [x] Folded (cover screen) and unfolded layouts: safe-area insets, all three tabs checked on the cover screen.
 - [x] Remember the last target IP/port (`target.json`, verified across force-stop).
 - [x] AP tab shows when the Switch was last seen and its last request (the old "Conn. test" waited for an HTTP check this Switch never makes).

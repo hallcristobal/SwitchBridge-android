@@ -10,4 +10,7 @@
   <!-- Optional, debug only: lets the DNS log read dnsmasq's output. Never granted
        by default; enable with: adb shell pm grant dev.switchbridge.app android.permission.READ_LOGS -->
   <uses-permission android:name="android.permission.READ_LOGS" tools:ignore="ProtectedPermissions" />
+  <!-- Optional, debug only: lets the client list read dumpsys tethering/network_stack (IPs, hostnames).
+       Enable with: adb shell pm grant dev.switchbridge.app android.permission.DUMP -->
+  <uses-permission android:name="android.permission.DUMP" tools:ignore="ProtectedPermissions" />
 </manifest>

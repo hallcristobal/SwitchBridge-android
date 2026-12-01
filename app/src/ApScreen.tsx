@@ -1,16 +1,18 @@
 import { useState } from 'react';
-import { PermissionsAndroid, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { PermissionsAndroid, Platform, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 
 import Bridge, { NetKind, Status } from '../modules/bridge';
-import { Button, color, errMsg, Row, s as ui } from './ui';
+import { startBlockers } from './airgap';
+import ClientsModal from './ClientsModal';
+import { stopReasonText, t } from './i18n';
+import { Button, color, errMsg, font, Icon, IconName, Row, s as ui, Section, Tone, toneColor } from './ui';
 
-type Tone = 'ok' | 'warn' | 'bad' | 'idle';
-type Tile = { label: string; value: string; tone: Tone };
+const GAP = 20;
+const DEFAULT_GATEWAY = '192.168.49.1'; // Wi-Fi Direct group owner address
 
-const ago = (t: number) => {
-  const sec = Math.max(0, Math.round((Date.now() - t) / 1000));
-  return sec < 60 ? `${sec}s` : `${Math.round(sec / 60)}m`;
-};
+type Tile = { icon: IconName; label: string; value: string; tone: Tone; note?: string; clients?: boolean };
+
+const ago = (at: number) => t.ago(Math.max(0, Math.round((Date.now() - at) / 1000)));
 
 async function askPermission() {
   const p =
@@ -20,39 +22,40 @@ async function askPermission() {
   return (await PermissionsAndroid.request(p)) === PermissionsAndroid.RESULTS.GRANTED;
 }
 
-function netTile(s: Status, label: string, kinds: NetKind[], offText: string, activeText = 'Active'): Tile {
+function netTile(s: Status, icon: IconName, label: string, kinds: NetKind[], offText = t.value.off, activeText = t.value.on): Tile {
   const ns = s.networks.filter((n) => kinds.includes(n.kind));
-  if (!ns.length) return { label, value: offText, tone: 'ok' };
-  if (ns.every((n) => n.suspended)) return { label, value: 'Shutting down…', tone: 'warn' };
-  return { label, value: activeText, tone: 'bad' };
+  if (!ns.length) return { icon, label, value: offText, tone: 'ok' };
+  if (ns.every((n) => n.suspended)) return { icon, label, value: t.value.ending, tone: 'warn', note: t.note.shuttingDown };
+  return { icon, label, value: activeText, tone: 'bad', note: t.note.breaksGap };
 }
 
 function tiles(s: Status): Tile[] {
-  const wifi = netTile(s, 'Wi-Fi', ['wifi'], '', 'Connected');
-  const dns = 'AP DNS upstream';
+  const wifi = netTile(s, 'wifi', t.tile.wifi, ['wifi'], '', t.value.connected);
+  const dns = (value: string, tone: Tone, note?: string): Tile => ({ icon: 'server', label: t.tile.dns, value, tone, note });
+  const n = s.ap.clients.length;
   return [
-    { label: 'Airplane mode', value: s.airplane ? 'On' : 'Off', tone: s.airplane ? 'ok' : 'bad' },
+    { icon: 'plane', label: t.tile.airplane, value: s.airplane ? t.value.on : t.value.off, tone: s.airplane ? 'ok' : 'bad' },
     wifi.value
       ? wifi
       : s.wifiRadio
-        ? { label: 'Wi-Fi', value: 'On · not connected', tone: 'ok' }
-        : { label: 'Wi-Fi', value: 'Off (AP needs it on)', tone: 'warn' },
-    netTile(s, 'Mobile data', ['cellular'], 'Off'),
-    netTile(s, 'Wi-Fi Calling', ['ims'], 'Off'),
-    netTile(s, 'VPN', ['vpn'], 'Off'),
-    netTile(s, 'Other networks', ['ethernet', 'bluetooth', 'other'], 'None'),
+        ? { icon: 'wifi', label: t.tile.wifi, value: t.value.on, tone: 'ok', note: t.note.wifiReady }
+        : { icon: 'wifi', label: t.tile.wifi, value: t.value.off, tone: 'warn', note: t.note.wifiOff },
+    netTile(s, 'signal', t.tile.mobile, ['cellular']),
+    netTile(s, 'phone', t.tile.wifiCalling, ['ims']),
+    netTile(s, 'shield', t.tile.vpn, ['vpn']),
+    netTile(s, 'sitemap', t.tile.other, ['ethernet', 'bluetooth', 'other'], t.value.none, t.value.found),
     !s.ap.running
-      ? { label: dns, value: '—', tone: 'idle' }
+      ? dns(t.value.na, 'idle', t.note.apStopped)
       : !s.dns.logAccess
-        ? { label: dns, value: 'Unknown (no log access)', tone: 'idle' }
+        ? dns(t.value.unknown, 'idle', t.note.grantLogs)
         : s.dns.upstream === 'none'
-          ? { label: dns, value: 'None', tone: 'ok' }
+          ? dns(t.value.none, 'ok')
           : s.dns.upstream === null
-            ? { label: dns, value: 'Waiting…', tone: 'idle' }
-            : { label: dns, value: s.dns.upstream, tone: 'bad' },
+            ? dns(t.value.pending, 'idle')
+            : dns(t.value.set, 'bad', s.dns.upstream),
     s.ap.running
-      ? { label: 'Bridge AP', value: `Up · ${s.ap.clients.length} client${s.ap.clients.length === 1 ? '' : 's'}`, tone: 'ok' }
-      : { label: 'Bridge AP', value: 'Stopped', tone: 'idle' },
+      ? { icon: 'feed', label: t.tile.ap, value: t.value.up, tone: 'ok', note: t.note.clients(n), clients: true }
+      : { icon: 'feed', label: t.tile.ap, value: t.value.off, tone: 'idle' },
   ];
 }
 
@@ -60,6 +63,18 @@ export default function ApScreen({ status, refresh }: { status: Status; refresh:
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const { ap } = status;
+  // Unfolded inner screen (~1000 dp) → 2 columns; folded cover screen (~450–520 dp) → 1.
+  // 600 dp is Android's compact/medium window-size breakpoint. useWindowDimensions updates on fold.
+  const cols = useWindowDimensions().width >= 600 ? 2 : 1;
+  // Explicit widths from the measured grid: percentage flex-basis was resolved once and
+  // went stale across fold/unfold (4 columns after unfolding, 1 after folding).
+  const [gridW, setGridW] = useState(0);
+  const [showClients, setShowClients] = useState(false);
+  // Start is locked until every prerequisite is met; Stop is never locked.
+  const blockers = ap.running ? [] : startBlockers(status);
+  const locked = blockers.length > 0;
+  const cellW = gridW ? Math.floor((gridW - GAP * (cols - 1)) / cols) : undefined;
+  const proxyAddr = `${ap.gateway ?? DEFAULT_GATEWAY}:${ap.proxyPort}`;
 
   async function toggle() {
     setBusy(true);
@@ -68,7 +83,7 @@ export default function ApScreen({ status, refresh }: { status: Status; refresh:
       if (ap.running) {
         await Bridge.stopAp();
       } else {
-        if (!(await askPermission())) throw new Error('Permission denied');
+        if (!(await askPermission())) throw new Error(t.ap.permissionDenied);
         await Bridge.startAp();
       }
       refresh();
@@ -80,70 +95,116 @@ export default function ApScreen({ status, refresh }: { status: Status; refresh:
   }
 
   return (
-    <ScrollView contentContainerStyle={{ gap: 8 }}>
-      <View style={s.grid}>
-        {tiles(status).map((t) => (
-          <View key={t.label} style={[s.tile, tone[t.tone]]}>
-            <Text style={s.tileLabel}>{t.label}</Text>
-            <Text style={s.tileValue} numberOfLines={1}>{t.value}</Text>
-          </View>
+    <ScrollView contentContainerStyle={{ gap: 12, paddingBottom: 12 }}>
+      <View style={s.grid} onLayout={(e) => setGridW(e.nativeEvent.layout.width)}>
+        {tiles(status).map((tile) => (
+          <Pressable
+            key={tile.label}
+            disabled={!tile.clients}
+            onPress={() => setShowClients(true)}
+            accessibilityRole={tile.clients ? 'button' : undefined}
+            accessibilityHint={tile.clients ? t.ap.clientsHint : undefined}
+            style={[s.cell, { width: cellW ?? '100%' }]}
+          >
+            <View style={s.cellTop}>
+              <Icon name={tile.icon} size={17} />
+              <Text style={s.cellLabel} numberOfLines={1}>{tile.label}</Text>
+              <Text style={[s.cellValue, { color: toneColor[tile.tone] }]}>{tile.value}</Text>
+              {/* ✓ = as it should be, ✗ = breaks/blocks the air gap, ⚠ = transient (resolves itself). */}
+              <View style={s.mark}>
+                {tile.tone === 'ok' && <Icon name="check" size={17} tint={color.green} />}
+                {tile.tone === 'bad' && <Icon name="times" size={17} tint={color.red} />}
+                {tile.tone === 'warn' && <Icon name="exclamation-triangle" size={15} tint={color.yellow} />}
+              </View>
+            </View>
+            <Text style={[s.cellNote, tile.clients && { color: color.turquoise }]} numberOfLines={1}>
+              {tile.note ?? ' '}
+            </Text>
+            <View style={ui.divider} />
+          </Pressable>
         ))}
       </View>
 
       <Button
-        title={busy ? '…' : ap.running ? 'Stop AP' : 'Start AP'}
-        tone={ap.running ? 'bad' : 'ok'}
-        disabled={busy}
+        icon={ap.running ? 'power-off' : locked ? 'lock' : 'feed'}
+        title={busy ? t.ap.busy : ap.running ? t.ap.stop : t.ap.start}
+        danger={ap.running}
+        disabled={busy || locked}
         onPress={toggle}
       />
+      {locked && (
+        <View style={{ gap: 6 }} accessibilityLabel={t.ap.lockedA11y(blockers.map((b) => b.text).join('. '))}>
+          {blockers.map((b) => (
+            <View key={b.text} style={s.blocker}>
+              <Icon name={b.wait ? 'clock-o' : 'times'} size={16} tint={b.wait ? color.yellow : color.red} />
+              <Text style={[s.blockerText, { color: b.wait ? color.yellow : color.text }]}>{b.text}</Text>
+            </View>
+          ))}
+        </View>
+      )}
       {!!error && <Text style={ui.error}>{error}</Text>}
-      {!ap.running && ap.stopReason && <Text style={ui.error}>AP stopped: {ap.stopReason}</Text>}
+      {!ap.running && ap.stopReason && <Text style={ui.error}>{t.ap.stoppedBecause(stopReasonText(ap.stopReason))}</Text>}
 
-      <View style={ui.card}>
-        <Row k="Network" v={ap.ssid} />
-        <Row k="Password" v={ap.passphrase} />
-        <Row k="Security" v="WPA2-PSK" />
-        <Row
-          k="Proxy"
-          v={`${ap.gateway ?? '192.168.49.1'} : ${ap.proxyPort}${ap.running ? (ap.proxyListening ? '  ✓ listening' : '  ✗ not listening') : ''}`}
-        />
+      {/* Live details only while running; when stopped, the stable credentials are shown as setup info. */}
+      <View>
+        <Section title={t.ap.accessPoint} />
+        <View style={s.status}>
+          <Text style={s.statusKey}>{t.ap.status}</Text>
+          <Text style={[s.statusVal, { color: ap.running ? color.turquoise : color.inactive }]}>
+            {ap.running ? t.ap.running : t.ap.stopped}
+          </Text>
+        </View>
         {ap.running && (
           <>
-            <Row k="Clients" v={ap.clients.join(', ') || 'none'} />
-            <Row
-              k="Switch"
-              v={ap.lastRequestAt ? `${ap.lastClientIp} · seen ${ago(ap.lastRequestAt)} ago` : 'no requests yet'}
-            />
-            {ap.lastRequest && <Row k="Last req." v={ap.lastRequest} />}
-            {/* The Switch may only use its HTTPS check (CONNECT …:443), which can't be faked
-                and is refused; it still reports connected. Only plain HTTP checks get a 200. */}
-            <Row
-              k="HTTP check"
-              v={ap.conntestOk ? '✓ answered 200' : ap.lastRequestAt ? 'not used (Switch checks over HTTPS)' : 'waiting…'}
-            />
+            <Row k={t.ap.network} v={ap.ssid} />
+            <Row k={t.ap.password} v={ap.passphrase} highlight />
+            <Row k={t.ap.security} v="WPA2-PSK" />
+            <Row k={t.ap.proxy} v={t.ap.proxyValue(proxyAddr, ap.proxyListening)} />
           </>
         )}
-        {!ap.running && (
-          <Text style={ui.hint}>
-            Turn on airplane mode, then turn Wi-Fi back on without joining a network. Switch setup (once): Manual
-            Setup with the network and password above, security WPA2-PSK, proxy on.
-          </Text>
-        )}
       </View>
+
+      {ap.running ? (
+        <View>
+          <Section title={t.ap.switch} />
+          <Pressable accessibilityRole="button" accessibilityHint={t.ap.clientsHint} onPress={() => setShowClients(true)}>
+            <Row k={t.ap.clients} v={t.ap.clientsValue(ap.clients.length)} />
+          </Pressable>
+          <Row
+            k={t.ap.address}
+            v={ap.lastRequestAt && ap.lastClientIp ? t.ap.addressValue(ap.lastClientIp, ago(ap.lastRequestAt)) : t.ap.noRequests}
+          />
+          {ap.lastRequest && <Row k={t.ap.lastRequest} v={ap.lastRequest} />}
+          {/* The Switch may only use its HTTPS check (CONNECT …:443), which can't be faked
+              and is refused; it still reports connected. Only plain HTTP checks get a 200. */}
+          <Row k={t.ap.httpCheck} v={ap.conntestOk ? t.ap.httpOk : ap.lastRequestAt ? t.ap.httpUnused : t.ap.waiting} />
+        </View>
+      ) : (
+        <View>
+          <Section title={t.ap.setup} />
+          <Row k={t.ap.network} v={ap.ssid} />
+          <Row k={t.ap.password} v={ap.passphrase} highlight />
+          <Row k={t.ap.security} v="WPA2-PSK" />
+          <Row k={t.ap.proxy} v={proxyAddr} />
+          <Text style={[ui.hint, { marginTop: 6 }]}>{t.ap.setupHint}</Text>
+        </View>
+      )}
+      <ClientsModal visible={showClients} onClose={() => setShowClients(false)} />
     </ScrollView>
   );
 }
 
-const tone = StyleSheet.create({
-  ok: { borderLeftColor: color.ok, backgroundColor: color.okBg },
-  warn: { borderLeftColor: color.warn, backgroundColor: color.warnBg },
-  bad: { borderLeftColor: color.bad, backgroundColor: color.badBg },
-  idle: { borderLeftColor: color.idle, backgroundColor: color.panel },
-});
-
 const s = StyleSheet.create({
-  grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
-  tile: { flexGrow: 1, flexBasis: '40%', borderLeftWidth: 4, borderRadius: 6, paddingVertical: 6, paddingHorizontal: 8 },
-  tileLabel: { fontSize: 11, color: color.muted },
-  tileValue: { fontSize: 14, fontWeight: '600', color: color.text },
+  grid: { flexDirection: 'row', flexWrap: 'wrap', columnGap: GAP },
+  cell: { paddingTop: 10, gap: 2 },
+  cellTop: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  cellLabel: { flex: 1, fontFamily: font.regular, fontSize: 16, color: color.text },
+  cellValue: { fontFamily: font.regular, fontSize: 16, letterSpacing: 0.5 },
+  mark: { width: 18, alignItems: 'center' },
+  cellNote: { fontFamily: font.regular, fontSize: 12, color: color.textDim, marginLeft: 27, marginBottom: 8 },
+  blocker: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 4 },
+  blockerText: { flex: 1, fontFamily: font.regular, fontSize: 15 },
+  status: { flexDirection: 'row', gap: 8, paddingVertical: 1 },
+  statusKey: { width: 96, fontFamily: font.regular, color: color.text, fontSize: 14 },
+  statusVal: { flex: 1, fontFamily: font.regular, fontSize: 15 },
 });
