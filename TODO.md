@@ -5,6 +5,7 @@
   - [ ] Connect with an 8 s timeout, write, `shutdownOutput()` (half-close, like `PicoBridgeClient::shutdownWrite`), read until EOF with a 120 s timeout for the first byte and 5 s after. Log each step and the response under `relay`.
   - [ ] Run it off the JS thread (a `Coroutine` with `Dispatchers.IO`), and stream progress/response lines as `relay` log events.
   - [ ] Keep the screen awake during a send (`expo-keep-awake`).
+  - [ ] Default the port to **9026** (CivSwitch's Remote JS Loader, per the Pico bridge README).
   - [ ] Test without a Switch: `nc -l 9000 > out.bin` on a laptop joined to the AP, then compare checksums.
 
 ## Later
